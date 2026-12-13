@@ -5,6 +5,10 @@ export const REMARKS = [
   'Cash not ready, deliver tomorrow'
 ];
 
+export const COURIERS = ['Trax', 'TCS', 'Post Office'];
+// Older caller records have a single "courier".
+export const couriersOf = c => c.couriers || (c.courier ? [c.courier] : []);
+
 export const cleanTracking = v => String(v ?? '').trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
 
 export function dayKey(d = new Date()) {
@@ -42,7 +46,7 @@ export function parseCsv(text) {
 }
 
 const COLUMNS = {
-  tracking: [/consignment\s*(#|no|number)/, /tracking/, /^cn\b/, /^cn\s*#/, /consignment$/],
+  tracking: [/consignment\s*(#|no|number)/, /tracking/, /article\s*(#|no|number|id)/, /^cn\b/, /^cn\s*#/, /consignment$/],
   phone: [/phone/, /mobile/, /contact\s*(no|number|#)/],
   city: [/destination/, /consignee\s*city/, /city/],
   amount: [/cod/, /collection\s*amount/, /amount/],

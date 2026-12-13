@@ -4,7 +4,7 @@ import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, si
 import { getFirestore, collection, doc, getDoc, getDocs, setDoc, updateDoc, writeBatch, query, where, onSnapshot, serverTimestamp }
   from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
 import { firebaseConfig, ADMIN_EMAIL } from './config.js';
-import { REMARKS, cleanTracking, dayKey, lastDays, outcomeOf, parseCsv, parseRows, assign, stats, warnings, summary } from './logic.js';
+import { REMARKS, COURIERS, couriersOf, cleanTracking, dayKey, lastDays, outcomeOf, parseCsv, parseRows, assign, stats, warnings, summary } from './logic.js';
 
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
@@ -74,20 +74,20 @@ function callerHome() {
   const todo = list().filter(p => p.status === 'pending');
   const done = list().filter(p => p.status === 'done' && p.calledDay === dayKey())
     .sort((a, b) => (b.calledAt?.seconds || 0) - (a.calledAt?.seconds || 0));
-  return header(`${S.me.name} · ${S.me.courier}`) + `
+  return header(`${S.me.name} · ${couriersOf(S.me).join(', ')}`) + `
 <div class="card"><h2>${s.left ? s.left + ' parcels to call' : 'No parcels waiting'}</h2>${bar(s.done, s.total)}<p class="mute">${s.done} of ${s.total} done</p></div>
 ${S.note ? `<div class="card"><b class="warn">${esc(S.note)}</b></div>` : ''}
 ${S.saved ? `<div class="card"><b class="ok">Saved ${esc(S.saved.tracking)}</b>${S.saved.result === 'yes'
-    ? `<p>Now give this advice in the ${esc(S.me.courier)} portal: <b>${esc(S.saved.remark)}</b></p><button data-copy="${esc(S.saved.tracking)}">Copy tracking number</button>` : ''}</div>` : ''}
-<form id="paste" class="card"><label for="trk"><b>Paste tracking number</b></label><input id="trk" autocomplete="off" placeholder="Paste here"><button class="primary">Open parcel</button></form>
-<h3>Waiting for your call</h3>${todo.map(p => `<button class="left" data-tr="${esc(p.tracking)}">${esc(p.tracking)}<br><span class="mute">${esc(p.city)}${p.amount ? ' · Rs ' + p.amount : ''}</span></button>`).join('') || '<p class="mute">Nothing left.</p>'}
-<h3>Done today</h3><div class="card">${done.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${timeOf(p)}</span><br>${esc(summary(p))}</div>`).join('') || '<p class="mute">Nothing yet.</p>'}</div>`;
+    ? `<p>${S.saved.courier === 'Post Office' ? 'Follow up with the Post Office' : `Now give this advice in the ${esc(S.saved.courier)} portal`}: <b>${esc(S.saved.remark)}</b></p><button data-copy="${esc(S.saved.tracking)}">Copy tracking number</button>` : ''}</div>` : ''}
+<form id="paste" class="card"><label for="trk"><b>Paste tracking number</b></label><input id="trk" autocomplete="off" placeholder="Paste here">${couriersOf(S.me).length > 1 ? `<select id="pcourier" aria-label="Courier, for a number that is not in your list">${couriersOf(S.me).map(x => `<option>${x}</option>`).join('')}</select>` : ''}<button class="primary">Open parcel</button></form>
+<h3>Waiting for your call</h3>${todo.map(p => `<button class="left" data-tr="${esc(p.tracking)}">${esc(p.tracking)}<br><span class="mute">${esc(p.courier)} · ${esc(p.city)}${p.amount ? ' · Rs ' + p.amount : ''}</span></button>`).join('') || '<p class="mute">Nothing left.</p>'}
+<h3>Done today</h3><div class="card">${done.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${esc(p.courier)} ${timeOf(p)}</span><br>${esc(summary(p))}</div>`).join('') || '<p class="mute">Nothing yet.</p>'}</div>`;
 }
 
 function question() {
   const p = S.cur;
   const head = `<div class="top"><button data-a="back">← Back</button><span class="mute">Question ${S.step} of 3</span></div>${bar(S.step, 3)}
-<div class="card"><b>${esc(p.tracking)}</b><p class="mute">${p.extra ? 'This number was not in your list' : [p.name, p.city, p.amount ? 'Rs ' + p.amount : ''].filter(Boolean).map(esc).join(' · ')}</p>
+<div class="card"><b>${esc(p.courier)} · ${esc(p.tracking)}</b><p class="mute">${p.extra ? 'This number was not in your list' : [p.name, p.city, p.amount ? 'Rs ' + p.amount : ''].filter(Boolean).map(esc).join(' · ')}</p>
 ${p.phone ? `<a class="btn primary" data-a="call" href="tel:${esc(p.phone)}">📞 Call ${esc(p.phone)}</a>` : ''}</div>`;
   if (S.step === 1) return head + `<h2>Did the customer pick up the call?</h2><div class="two"><button class="big yes" data-a="py">Yes</button><button class="big no" data-a="pn">No</button></div>`;
   if (S.step === 2) return head + `<h2>Does the customer want the parcel?</h2><div class="two"><button class="big yes" data-a="wy">Yes</button><button class="big no" data-a="wn">No</button></div>`;
@@ -109,13 +109,15 @@ function admin() {
         const mine = all.filter(p => p.assignedTo === c.id && (p.status === 'pending' || p.calledDay === today));
         const week = all.filter(p => p.calledBy === c.id && p.outcome);
         const del = week.filter(p => p.outcome === 'delivered').length;
-        const others = S.callers.filter(o => o.id !== c.id && o.active && o.courier === c.courier);
-        return `<div class="card"><div class="top"><b>${esc(c.name)} · ${esc(c.courier)}</b><b class="${s.left ? 'warn' : 'ok'}">${s.left ? s.left + ' left' : s.total ? 'Complete' : 'No parcels'}</b></div>
+        // Only the pending parcels of a courier that the other caller handles can move to her.
+        const movable = o => mine.filter(p => p.status === 'pending' && couriersOf(o).includes(p.courier)).length;
+        const others = S.callers.filter(o => o.id !== c.id && o.active && movable(o));
+        return `<div class="card"><div class="top"><b>${esc(c.name)} · ${esc(couriersOf(c).join(', '))}</b><b class="${s.left ? 'warn' : 'ok'}">${s.left ? s.left + ' left' : s.total ? 'Complete' : 'No parcels'}</b></div>
 ${bar(s.done, s.total)}<p class="mute">${s.done} of ${s.total} called${week.length ? ` · last 7 days: ${del} of ${week.length} delivered` : ''}</p>
 <div class="three"><div class="num"><b>${s.np}</b>Not picked</div><div class="num"><b>${s.yes}</b>Want</div><div class="num"><b>${s.no}</b>Do not want</div></div>
 <button data-card="${c.id}">${S.open === c.id ? 'Hide parcels' : 'See parcels'}</button>
-${S.open === c.id ? mine.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${timeOf(p)}</span><br>${p.status === 'done' ? esc(summary(p)) : '<span class="warn">Not called yet</span>'}</div>`).join('') +
-          (s.left ? others.map(o => `<button data-move="${c.id}" data-to="${o.id}">Give ${s.left} pending to ${esc(o.name)}</button>`).join('') : '') : ''}</div>`;
+${S.open === c.id ? mine.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${esc(p.courier)} ${timeOf(p)}</span><br>${p.status === 'done' ? esc(summary(p)) : '<span class="warn">Not called yet</span>'}</div>`).join('') +
+          (s.left ? others.map(o => `<button data-move="${c.id}" data-to="${o.id}">Give ${movable(o)} pending to ${esc(o.name)}</button>`).join('') : '') : ''}</div>`;
       }).join('') || '<div class="card">Add your callers in the Callers tab, then upload parcels.</div>');
   }
   if (S.tab === 'warn') body = flags.map(f => `<div class="card"><b class="bad">${esc(nameOf(f.id))}</b><p>${esc(f.text)}</p></div>`).join('') || '<div class="card ok">No alerts.</div>';
@@ -129,7 +131,7 @@ ${p.check ? `<p class="${p.check === 'ok' ? 'ok' : 'bad'}">${p.check === 'ok' ? 
   if (S.tab === 'import') {
     const pv = S.preview;
     body = `<div class="card"><h2>Upload courier report</h2><p class="mute">Choose the Excel or CSV file from the courier, or paste tracking numbers, one per line. New failed parcels are shared between callers. Parcels already in the app only get their delivered or returned result updated.</p>
-<label for="courier">Courier</label><select id="courier"><option ${S.courier === 'Trax' ? 'selected' : ''}>Trax</option><option ${S.courier === 'TCS' ? 'selected' : ''}>TCS</option></select>
+<label for="courier">Courier</label><select id="courier">${COURIERS.map(x => `<option ${S.courier === x ? 'selected' : ''}>${x}</option>`).join('')}</select>
 <input id="file" type="file" accept=".csv,.xlsx,.xls,.txt" aria-label="Report file">
 <textarea id="pasted" rows="4" aria-label="Tracking numbers" placeholder="Or paste here"></textarea><button data-a="read">Read</button></div>
 ${pv ? `<div class="card"><b>${pv.rows.length} parcels found</b><p class="mute">${pv.rows.filter(r => r.phone).length} with phone number · ${pv.rows.filter(r => outcomeOf(r.status)).length} already delivered or returned</p><button class="primary" data-a="import">Add to app</button></div>` : ''}`;
@@ -137,19 +139,21 @@ ${pv ? `<div class="card"><b>${pv.rows.length} parcels found</b><p class="mute">
   if (S.tab === 'callers') body = `<form id="addcaller" class="card"><h2>Add a caller</h2><label for="cname">Name</label><input id="cname" required>
 <label for="cuser">Username (small letters, no spaces)</label><input id="cuser" pattern="[a-z0-9._]{3,30}" required autocomplete="off">
 <label for="cpass">Password (at least 6)</label><input id="cpass" type="password" minlength="6" required autocomplete="new-password">
-<label for="ccourier">Courier</label><select id="ccourier"><option>Trax</option><option>TCS</option></select><button class="primary">Create login</button></form>
-${S.callers.map(c => `<div class="card"><div class="top"><b>${esc(c.name)} · ${esc(c.courier)}</b><button data-toggle="${c.id}">${c.active ? 'Stop access' : 'Allow access'}</button></div><p class="mute">Username: ${esc(c.username)}${c.active ? '' : ' · stopped'}</p></div>`).join('')}`;
+<p>Couriers (tick one or more)</p>${COURIERS.map(x => `<label><input type="checkbox" name="cc" value="${x}" style="width:auto;margin-right:10px">${x}</label>`).join('')}<button class="primary">Create login</button></form>
+${S.callers.map(c => `<div class="card"><div class="top"><b>${esc(c.name)}</b><button data-toggle="${c.id}">${c.active ? 'Stop access' : 'Allow access'}</button></div><p class="mute">Username: ${esc(c.username)}${c.active ? '' : ' · stopped'}</p><div class="three">${COURIERS.map(x => `<button class="${couriersOf(c).includes(x) ? 'primary' : ''}" data-cour="${c.id}" data-name="${x}">${couriersOf(c).includes(x) ? '✓ ' : ''}${x}</button>`).join('')}</div></div>`).join('')}`;
   return header('Admin') + tabs + (S.note ? `<div class="card"><b class="ok">${esc(S.note)}</b></div>` : '') + body;
 }
 
 function draw() {
   // Do not wipe what someone is typing when live data arrives.
-  const keep = ['trk', 'txt', 'pasted', 'cname', 'cuser', 'cpass', 'u', 'p', 'ccourier']
+  const keep = ['trk', 'txt', 'pasted', 'cname', 'cuser', 'cpass', 'u', 'p', 'pcourier']
     .map(id => [id, document.getElementById(id)]).filter(x => x[1]).map(([id, el]) => [id, el.value, el === document.activeElement]);
+  const ticked = [...document.querySelectorAll('input[name="cc"]:checked')].map(x => x.value);
   const file = document.getElementById('file');
   const screen = !S.me ? loginScreen() : S.me.role === 'admin' ? admin() : S.cur ? question() : callerHome();
   root.innerHTML = (S.error ? `<div class="card"><b class="bad">${esc(S.error)}</b></div>` : '') + screen;
   keep.forEach(([id, value, focused]) => { const el = document.getElementById(id); if (el) { el.value = value; if (focused) el.focus(); } });
+  document.querySelectorAll('input[name="cc"]').forEach(x => { x.checked = ticked.includes(x.value); });
   if (file?.files.length) document.getElementById('file')?.replaceWith(file);
 }
 
@@ -160,14 +164,14 @@ function openParcel(value) {
   if (t.length < 6) { S.note = 'Paste a full tracking number first.'; return; }
   const p = S.parcels.get(t);
   if (p?.status === 'done') { S.note = `Already done at ${timeOf(p)}.`; return; }
-  S.cur = p ? { ...p } : { tracking: t, extra: true, courier: S.me.courier };
+  S.cur = p ? { ...p } : { tracking: t, extra: true, courier: document.getElementById('pcourier')?.value || couriersOf(S.me)[0] };
   S.step = 1; S.custom = false;
 }
 
 async function finish(result, remark = '') {
   const p = S.cur;
   const data = { status: 'done', result, remark, calledBy: S.me.id, calledAt: serverTimestamp(), calledDay: dayKey(), tapped: !!p.tapped };
-  S.cur = null; S.saved = { tracking: p.tracking, result, remark }; draw();
+  S.cur = null; S.saved = { tracking: p.tracking, courier: p.courier, result, remark }; draw();
   const ref = doc(db, 'parcels', p.tracking);
   try {
     if (p.extra) await setDoc(ref, { ...data, tracking: p.tracking, courier: p.courier, assignedTo: S.me.id, extra: true });
@@ -203,7 +207,7 @@ async function importParcels() {
     const snap = await getDoc(doc(db, 'parcels', r.tracking));
     if (snap.exists()) known.set(r.tracking, snap.data());
   }
-  const callers = S.callers.filter(c => c.active && c.courier === courier);
+  const callers = S.callers.filter(c => c.active && couriersOf(c).includes(courier));
   const fresh = rows.filter(r => !known.has(r.tracking) && !outcomeOf(r.status));
   if (fresh.length && !callers.length) { S.note = `Add a ${courier} caller first.`; return draw(); }
   const pending = {};
@@ -229,12 +233,14 @@ async function importParcels() {
 
 async function addCaller() {
   const v = id => document.getElementById(id).value.trim();
-  const name = v('cname'), username = v('cuser'), courier = v('ccourier'), password = document.getElementById('cpass').value;
+  const name = v('cname'), username = v('cuser'), password = document.getElementById('cpass').value;
+  const couriers = [...document.querySelectorAll('input[name="cc"]:checked')].map(x => x.value);
+  if (!couriers.length) { S.note = 'Tick at least one courier.'; return draw(); }
   // A second app instance keeps the admin logged in while the new login is created.
   const temp = initializeApp(firebaseConfig, 'temp' + Date.now());
   try {
     const cred = await createUserWithEmailAndPassword(getAuth(temp), emailFor(username), password);
-    await setDoc(doc(db, 'users', cred.user.uid), { name, username, courier, role: 'caller', active: true });
+    await setDoc(doc(db, 'users', cred.user.uid), { name, username, couriers, role: 'caller', active: true });
     await signOut(getAuth(temp));
     document.getElementById('addcaller')?.reset();
     S.note = `${name} can now log in with username "${username}".`;
@@ -274,9 +280,15 @@ root.addEventListener('click', async e => {
     else if (d.card) S.open = S.open === d.card ? '' : d.card;
     else if (d.check) await updateDoc(doc(db, 'parcels', d.id), { check: d.check });
     else if (d.toggle) await updateDoc(doc(db, 'users', d.toggle), { active: !S.callers.find(c => c.id === d.toggle).active });
+    else if (d.cour) {
+      const has = couriersOf(S.callers.find(c => c.id === d.cour));
+      const couriers = has.includes(d.name) ? has.filter(x => x !== d.name) : [...has, d.name];
+      if (couriers.length) await updateDoc(doc(db, 'users', d.cour), { couriers });
+    }
     else if (d.move) {
       const batch = writeBatch(db);
-      list().filter(p => p.assignedTo === d.move && p.status === 'pending').slice(0, 400)
+      const theirs = couriersOf(S.callers.find(c => c.id === d.to));
+      list().filter(p => p.assignedTo === d.move && p.status === 'pending' && theirs.includes(p.courier)).slice(0, 400)
         .forEach(p => batch.update(doc(db, 'parcels', p.tracking), { assignedTo: d.to }));
       await batch.commit();
     }
