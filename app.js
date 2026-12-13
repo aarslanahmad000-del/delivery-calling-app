@@ -1,0 +1,287 @@
+import { initializeApp, deleteApp } from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js';
+import { getAuth, signInWithEmailAndPassword, createUserWithEmailAndPassword, signOut, onAuthStateChanged }
+  from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js';
+import { getFirestore, collection, doc, getDoc, getDocs, setDoc, updateDoc, writeBatch, query, where, onSnapshot, serverTimestamp }
+  from 'https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js';
+import { firebaseConfig, ADMIN_EMAIL } from './config.js';
+import { REMARKS, cleanTracking, dayKey, lastDays, outcomeOf, parseCsv, parseRows, assign, stats, warnings, summary } from './logic.js';
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const root = document.getElementById('app');
+const emailFor = u => u.includes('@') ? u : `${u.toLowerCase()}@calling.app`;
+const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const timeOf = p => p.calledAt?.toDate ? p.calledAt.toDate().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '';
+
+let S, unsubs = [];
+const reset = () => {
+  unsubs.forEach(u => u()); unsubs = [];
+  S = { me: null, parcels: new Map(), callers: [], cur: null, step: 0, custom: false, note: '', tab: 'team', open: '', preview: null, saved: null, error: '' };
+};
+reset();
+
+const list = () => [...S.parcels.values()];
+const fail = e => { S.error = e.code === 'permission-denied' ? 'You do not have permission for this.' : e.message; draw(); };
+
+function listen(q, key) {
+  let ids = new Set();
+  unsubs.push(onSnapshot(q, snap => {
+    if (key === 'callers') S.callers = snap.docs.map(d => ({ id: d.id, ...d.data() })).filter(u => u.role === 'caller');
+    else {
+      const next = new Set(snap.docs.map(d => d.id));
+      // A parcel can move between queries (pending → done), so drop it only if this query still owns it.
+      ids.forEach(id => { if (!next.has(id) && S.parcels.get(id)?._q === key) S.parcels.delete(id); });
+      snap.docs.forEach(d => S.parcels.set(d.id, { ...d.data(), _q: key }));
+      ids = next;
+    }
+    draw();
+  }, fail));
+}
+
+onAuthStateChanged(auth, async user => {
+  reset();
+  if (!user) return draw();
+  try {
+    const snap = await getDoc(doc(db, 'users', user.uid));
+    if (user.email === ADMIN_EMAIL) S.me = { id: user.uid, role: 'admin', name: 'Admin' };
+    else if (snap.exists() && snap.data().active) S.me = { id: user.uid, ...snap.data() };
+    else { await signOut(auth); S.error = 'This account is not active.'; return draw(); }
+    const parcels = collection(db, 'parcels');
+    if (S.me.role === 'admin') {
+      listen(collection(db, 'users'), 'callers');
+      listen(query(parcels, where('status', '==', 'pending')), 'pending');
+      listen(query(parcels, where('calledDay', 'in', lastDays(7))), 'recent');
+    } else {
+      listen(query(parcels, where('assignedTo', '==', user.uid), where('status', '==', 'pending')), 'pending');
+      listen(query(parcels, where('assignedTo', '==', user.uid), where('calledDay', '==', dayKey())), 'today');
+    }
+    draw();
+  } catch (e) { fail(e); }
+});
+
+/* ---------- screens ---------- */
+const header = t => `<div class="top"><b>${esc(t)}</b><button data-a="logout">Log out</button></div>`;
+const bar = (a, b) => `<div class="bar"><i style="width:${b ? a / b * 100 : 0}%"></i></div>`;
+
+const loginScreen = () => `<h1>Calling Team Monitor</h1>
+<form id="login" class="card"><label for="u">Username</label><input id="u" autocomplete="username" required>
+<label for="p">Password</label><input id="p" type="password" autocomplete="current-password" required>
+<button class="primary">Log in</button></form>`;
+
+function callerHome() {
+  const s = stats(list(), S.me.id, dayKey());
+  const todo = list().filter(p => p.status === 'pending');
+  const done = list().filter(p => p.status === 'done' && p.calledDay === dayKey())
+    .sort((a, b) => (b.calledAt?.seconds || 0) - (a.calledAt?.seconds || 0));
+  return header(`${S.me.name} · ${S.me.courier}`) + `
+<div class="card"><h2>${s.left ? s.left + ' parcels to call' : 'No parcels waiting'}</h2>${bar(s.done, s.total)}<p class="mute">${s.done} of ${s.total} done</p></div>
+${S.note ? `<div class="card"><b class="warn">${esc(S.note)}</b></div>` : ''}
+${S.saved ? `<div class="card"><b class="ok">Saved ${esc(S.saved.tracking)}</b>${S.saved.result === 'yes'
+    ? `<p>Now give this advice in the ${esc(S.me.courier)} portal: <b>${esc(S.saved.remark)}</b></p><button data-copy="${esc(S.saved.tracking)}">Copy tracking number</button>` : ''}</div>` : ''}
+<form id="paste" class="card"><label for="trk"><b>Paste tracking number</b></label><input id="trk" autocomplete="off" placeholder="Paste here"><button class="primary">Open parcel</button></form>
+<h3>Waiting for your call</h3>${todo.map(p => `<button class="left" data-tr="${esc(p.tracking)}">${esc(p.tracking)}<br><span class="mute">${esc(p.city)}${p.amount ? ' · Rs ' + p.amount : ''}</span></button>`).join('') || '<p class="mute">Nothing left.</p>'}
+<h3>Done today</h3><div class="card">${done.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${timeOf(p)}</span><br>${esc(summary(p))}</div>`).join('') || '<p class="mute">Nothing yet.</p>'}</div>`;
+}
+
+function question() {
+  const p = S.cur;
+  const head = `<div class="top"><button data-a="back">← Back</button><span class="mute">Question ${S.step} of 3</span></div>${bar(S.step, 3)}
+<div class="card"><b>${esc(p.tracking)}</b><p class="mute">${p.extra ? 'This number was not in your list' : [p.name, p.city, p.amount ? 'Rs ' + p.amount : ''].filter(Boolean).map(esc).join(' · ')}</p>
+${p.phone ? `<a class="btn primary" data-a="call" href="tel:${esc(p.phone)}">📞 Call ${esc(p.phone)}</a>` : ''}</div>`;
+  if (S.step === 1) return head + `<h2>Did the customer pick up the call?</h2><div class="two"><button class="big yes" data-a="py">Yes</button><button class="big no" data-a="pn">No</button></div>`;
+  if (S.step === 2) return head + `<h2>Does the customer want the parcel?</h2><div class="two"><button class="big yes" data-a="wy">Yes</button><button class="big no" data-a="wn">No</button></div>`;
+  return head + `<h2>What did the customer say?</h2>${REMARKS.map((r, i) => `<button class="left" data-rem="${i}">${esc(r)}</button>`).join('')}
+${S.custom ? '<textarea id="txt" rows="3" maxlength="300" aria-label="Your remark" placeholder="Write the remark"></textarea><button class="primary" data-a="cs">Save remark</button>' : '<button class="left" data-a="cu">+ Write my own remark</button>'}`;
+}
+
+function admin() {
+  const today = dayKey(), all = list(), flags = warnings(all, S.callers, today);
+  const nameOf = id => S.callers.find(c => c.id === id)?.name || 'Unknown';
+  const tabs = `<div class="tabs" style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px">${[['team', 'Team'], ['warn', `Alerts (${flags.length})`], ['check', 'Check'], ['import', 'Upload'], ['callers', 'Callers']]
+    .map(t => `<button class="${S.tab === t[0] ? 'on' : ''}" data-tab="${t[0]}">${t[1]}</button>`).join('')}</div>`;
+  let body = '';
+  if (S.tab === 'team') {
+    const sts = S.callers.map(c => ({ c, s: stats(all, c.id, today) })).filter(x => x.c.active || x.s.total);
+    const sum = k => sts.reduce((a, x) => a + x.s[k], 0);
+    body = `<div class="two"><div class="card num"><b>${sum('total')}</b>Total today</div><div class="card num"><b>${sum('done')}</b>Called</div><div class="card num"><b class="bad">${sum('left')}</b>Not called</div><div class="card num"><b class="ok">${sum('yes')}</b>Want parcel</div></div>` +
+      (sts.map(({ c, s }) => {
+        const mine = all.filter(p => p.assignedTo === c.id && (p.status === 'pending' || p.calledDay === today));
+        const week = all.filter(p => p.calledBy === c.id && p.outcome);
+        const del = week.filter(p => p.outcome === 'delivered').length;
+        const others = S.callers.filter(o => o.id !== c.id && o.active && o.courier === c.courier);
+        return `<div class="card"><div class="top"><b>${esc(c.name)} · ${esc(c.courier)}</b><b class="${s.left ? 'warn' : 'ok'}">${s.left ? s.left + ' left' : s.total ? 'Complete' : 'No parcels'}</b></div>
+${bar(s.done, s.total)}<p class="mute">${s.done} of ${s.total} called${week.length ? ` · last 7 days: ${del} of ${week.length} delivered` : ''}</p>
+<div class="three"><div class="num"><b>${s.np}</b>Not picked</div><div class="num"><b>${s.yes}</b>Want</div><div class="num"><b>${s.no}</b>Do not want</div></div>
+<button data-card="${c.id}">${S.open === c.id ? 'Hide parcels' : 'See parcels'}</button>
+${S.open === c.id ? mine.map(p => `<div class="line"><b>${esc(p.tracking)}</b> <span class="mute">${timeOf(p)}</span><br>${p.status === 'done' ? esc(summary(p)) : '<span class="warn">Not called yet</span>'}</div>`).join('') +
+          (s.left ? others.map(o => `<button data-move="${c.id}" data-to="${o.id}">Give ${s.left} pending to ${esc(o.name)}</button>`).join('') : '') : ''}</div>`;
+      }).join('') || '<div class="card">Add your callers in the Callers tab, then upload parcels.</div>');
+  }
+  if (S.tab === 'warn') body = flags.map(f => `<div class="card"><b class="bad">${esc(nameOf(f.id))}</b><p>${esc(f.text)}</p></div>`).join('') || '<div class="card ok">No alerts.</div>';
+  if (S.tab === 'check') {
+    // A stable pick: five of today's calls, chosen by tracking number so the list does not jump around.
+    const key = p => [...p.tracking].reverse().join('');
+    const sample = S.callers.flatMap(c => all.filter(p => p.calledBy === c.id && p.calledDay === today && !p.extra).sort((a, b) => key(a).localeCompare(key(b))).slice(0, 5));
+    body = `<p class="mute">Call these customers yourself and ask if your team called them.</p>` + (sample.map(p => `<div class="card"><b>${esc(p.tracking)} · ${esc(p.city)}</b>${p.phone ? `<a class="btn" href="tel:${esc(p.phone)}">📞 ${esc(p.phone)}</a>` : ''}<p>${esc(nameOf(p.calledBy))} saved: ${esc(summary(p))}</p>
+${p.check ? `<p class="${p.check === 'ok' ? 'ok' : 'bad'}">${p.check === 'ok' ? 'Confirmed' : 'Customer says nobody called'}</p>` : `<div class="two"><button class="yes" data-check="ok" data-id="${esc(p.tracking)}">Was called</button><button class="no" data-check="not-called" data-id="${esc(p.tracking)}">Not called</button></div>`}</div>`).join('') || '<div class="card">No calls yet today.</div>');
+  }
+  if (S.tab === 'import') {
+    const pv = S.preview;
+    body = `<div class="card"><h2>Upload courier report</h2><p class="mute">Choose the Excel or CSV file from the courier, or paste tracking numbers, one per line. New failed parcels are shared between callers. Parcels already in the app only get their delivered or returned result updated.</p>
+<label for="courier">Courier</label><select id="courier"><option ${S.courier === 'Trax' ? 'selected' : ''}>Trax</option><option ${S.courier === 'TCS' ? 'selected' : ''}>TCS</option></select>
+<input id="file" type="file" accept=".csv,.xlsx,.xls,.txt" aria-label="Report file">
+<textarea id="pasted" rows="4" aria-label="Tracking numbers" placeholder="Or paste here"></textarea><button data-a="read">Read</button></div>
+${pv ? `<div class="card"><b>${pv.rows.length} parcels found</b><p class="mute">${pv.rows.filter(r => r.phone).length} with phone number · ${pv.rows.filter(r => outcomeOf(r.status)).length} already delivered or returned</p><button class="primary" data-a="import">Add to app</button></div>` : ''}`;
+  }
+  if (S.tab === 'callers') body = `<form id="addcaller" class="card"><h2>Add a caller</h2><label for="cname">Name</label><input id="cname" required>
+<label for="cuser">Username (small letters, no spaces)</label><input id="cuser" pattern="[a-z0-9._]{3,30}" required autocomplete="off">
+<label for="cpass">Password (at least 6)</label><input id="cpass" type="password" minlength="6" required autocomplete="new-password">
+<label for="ccourier">Courier</label><select id="ccourier"><option>Trax</option><option>TCS</option></select><button class="primary">Create login</button></form>
+${S.callers.map(c => `<div class="card"><div class="top"><b>${esc(c.name)} · ${esc(c.courier)}</b><button data-toggle="${c.id}">${c.active ? 'Stop access' : 'Allow access'}</button></div><p class="mute">Username: ${esc(c.username)}${c.active ? '' : ' · stopped'}</p></div>`).join('')}`;
+  return header('Admin') + tabs + (S.note ? `<div class="card"><b class="ok">${esc(S.note)}</b></div>` : '') + body;
+}
+
+function draw() {
+  // Do not wipe what someone is typing when live data arrives.
+  const keep = ['trk', 'txt', 'pasted', 'cname', 'cuser', 'cpass', 'u', 'p', 'ccourier']
+    .map(id => [id, document.getElementById(id)]).filter(x => x[1]).map(([id, el]) => [id, el.value, el === document.activeElement]);
+  const file = document.getElementById('file');
+  const screen = !S.me ? loginScreen() : S.me.role === 'admin' ? admin() : S.cur ? question() : callerHome();
+  root.innerHTML = (S.error ? `<div class="card"><b class="bad">${esc(S.error)}</b></div>` : '') + screen;
+  keep.forEach(([id, value, focused]) => { const el = document.getElementById(id); if (el) { el.value = value; if (focused) el.focus(); } });
+  if (file?.files.length) document.getElementById('file')?.replaceWith(file);
+}
+
+/* ---------- actions ---------- */
+function openParcel(value) {
+  const t = cleanTracking(value);
+  S.note = ''; S.saved = null;
+  if (t.length < 6) { S.note = 'Paste a full tracking number first.'; return; }
+  const p = S.parcels.get(t);
+  if (p?.status === 'done') { S.note = `Already done at ${timeOf(p)}.`; return; }
+  S.cur = p ? { ...p } : { tracking: t, extra: true, courier: S.me.courier };
+  S.step = 1; S.custom = false;
+}
+
+async function finish(result, remark = '') {
+  const p = S.cur;
+  const data = { status: 'done', result, remark, calledBy: S.me.id, calledAt: serverTimestamp(), calledDay: dayKey(), tapped: !!p.tapped };
+  S.cur = null; S.saved = { tracking: p.tracking, result, remark }; draw();
+  const ref = doc(db, 'parcels', p.tracking);
+  try {
+    if (p.extra) await setDoc(ref, { ...data, tracking: p.tracking, courier: p.courier, assignedTo: S.me.id, extra: true });
+    else await updateDoc(ref, data);
+  } catch (e) {
+    S.saved = null;
+    S.note = e.code === 'permission-denied' ? `${p.tracking} was not saved. It belongs to another caller or is already done.` : `Not saved: ${e.message}`;
+  }
+  draw();
+}
+
+async function readReport() {
+  const courier = document.getElementById('courier').value;
+  const file = document.getElementById('file').files[0];
+  let rows;
+  if (file && /\.xlsx?$/i.test(file.name)) {
+    const wb = XLSX.read(await file.arrayBuffer());
+    rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: '' });
+  } else rows = parseCsv(file ? await file.text() : document.getElementById('pasted').value);
+  const parcels = parseRows(rows);
+  S.courier = courier;
+  S.preview = parcels.length ? { courier, rows: parcels } : null;
+  S.note = parcels.length ? '' : 'No tracking numbers found. Check the file has a tracking or consignment column.';
+  draw();
+}
+
+async function importParcels() {
+  const { courier, rows } = S.preview;
+  S.preview = null; S.note = 'Adding parcels…';
+  document.getElementById('pasted').value = ''; document.getElementById('file').value = ''; draw();
+  const known = new Map();
+  for (const r of rows) {
+    const snap = await getDoc(doc(db, 'parcels', r.tracking));
+    if (snap.exists()) known.set(r.tracking, snap.data());
+  }
+  const callers = S.callers.filter(c => c.active && c.courier === courier);
+  const fresh = rows.filter(r => !known.has(r.tracking) && !outcomeOf(r.status));
+  if (fresh.length && !callers.length) { S.note = `Add a ${courier} caller first.`; return draw(); }
+  const pending = {};
+  list().filter(p => p.status === 'pending').forEach(p => pending[p.assignedTo] = (pending[p.assignedTo] || 0) + 1);
+  const writes = assign(fresh, callers, pending).map(({ status, ...p }) => [p.tracking, { ...p, courier, status: 'pending', addedDay: dayKey() }]);
+  let updated = 0;
+  for (const r of rows) {
+    const old = known.get(r.tracking), outcome = outcomeOf(r.status);
+    if (old && outcome && old.outcome !== outcome) {
+      updated++;
+      // A parcel that is finished no longer needs a call.
+      writes.push([r.tracking, old.status === 'pending' ? { outcome, status: 'closed' } : { outcome }]);
+    }
+  }
+  for (let i = 0; i < writes.length; i += 400) {
+    const batch = writeBatch(db);
+    writes.slice(i, i + 400).forEach(([id, data]) => batch.set(doc(db, 'parcels', id), data, { merge: true }));
+    await batch.commit();
+  }
+  S.note = `${fresh.length} new parcels shared. ${updated} results updated.`;
+  draw();
+}
+
+async function addCaller() {
+  const v = id => document.getElementById(id).value.trim();
+  const name = v('cname'), username = v('cuser'), courier = v('ccourier'), password = document.getElementById('cpass').value;
+  // A second app instance keeps the admin logged in while the new login is created.
+  const temp = initializeApp(firebaseConfig, 'temp' + Date.now());
+  try {
+    const cred = await createUserWithEmailAndPassword(getAuth(temp), emailFor(username), password);
+    await setDoc(doc(db, 'users', cred.user.uid), { name, username, courier, role: 'caller', active: true });
+    await signOut(getAuth(temp));
+    document.getElementById('addcaller')?.reset();
+    S.note = `${name} can now log in with username "${username}".`;
+  } catch (e) {
+    S.note = e.code === 'auth/email-already-in-use' ? 'That username is already used.' : e.message;
+  } finally { await deleteApp(temp); draw(); }
+}
+
+root.addEventListener('submit', async e => {
+  e.preventDefault(); S.error = '';
+  if (e.target.id === 'login') {
+    try { await signInWithEmailAndPassword(auth, emailFor(document.getElementById('u').value.trim()), document.getElementById('p').value); }
+    catch { S.error = 'Wrong username or password.'; draw(); }
+  }
+  if (e.target.id === 'paste') { const el = document.getElementById('trk'), v = el.value; el.value = ''; openParcel(v); draw(); }
+  if (e.target.id === 'addcaller') addCaller();
+});
+
+root.addEventListener('click', async e => {
+  const b = e.target.closest('button,a[data-a]');
+  if (!b || (b.tagName === 'BUTTON' && b.closest('form'))) return;
+  const d = b.dataset, a = d.a;
+  try {
+    if (a === 'call') { S.cur.tapped = true; return; }
+    if (a === 'logout') return signOut(auth);
+    if (a === 'back') { if (S.step > 1) { S.step--; S.custom = false; } else S.cur = null; }
+    else if (a === 'py') S.step = 2;
+    else if (a === 'wy') S.step = 3;
+    else if (a === 'pn') return finish('np');
+    else if (a === 'wn') return finish('no');
+    else if (d.rem !== undefined) return finish('yes', REMARKS[d.rem]);
+    else if (a === 'cu') S.custom = true;
+    else if (a === 'cs') { const t = document.getElementById('txt').value.trim(); return t ? finish('yes', t) : undefined; }
+    else if (d.tr) openParcel(d.tr);
+    else if (d.copy) { await navigator.clipboard.writeText(d.copy); b.textContent = 'Copied'; return; }
+    else if (d.tab) { S.tab = d.tab; S.note = ''; }
+    else if (d.card) S.open = S.open === d.card ? '' : d.card;
+    else if (d.check) await updateDoc(doc(db, 'parcels', d.id), { check: d.check });
+    else if (d.toggle) await updateDoc(doc(db, 'users', d.toggle), { active: !S.callers.find(c => c.id === d.toggle).active });
+    else if (d.move) {
+      const batch = writeBatch(db);
+      list().filter(p => p.assignedTo === d.move && p.status === 'pending').slice(0, 400)
+        .forEach(p => batch.update(doc(db, 'parcels', p.tracking), { assignedTo: d.to }));
+      await batch.commit();
+    }
+    else if (a === 'read') return await readReport();
+    else if (a === 'import') return await importParcels();
+    draw();
+  } catch (err) { fail(err); }
+});

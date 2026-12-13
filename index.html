@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Calling Team Monitor</title>
+<style>
+:root{--bg:#eef2f3;--card:#fff;--ink:#10252b;--mute:#5b6e74;--line:#d5dfe2;--main:#0b6e78;--onmain:#fff;--ok:#137a48;--bad:#b3261e;--warn:#95600a}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0e1719;--card:#172326;--ink:#e6f0f2;--mute:#97abb0;--line:#2a3b40;--main:#4fc0ca;--onmain:#072024;--ok:#5ecf93;--bad:#ff8f86;--warn:#e9b355}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:520px;margin:auto;padding:16px;display:flex;flex-direction:column;gap:14px}
+h1{font-size:28px;margin:0}h2{font-size:23px;margin:0}h3{font-size:17px;margin:8px 0 0}
+p{margin:0}.mute{color:var(--mute);font-size:15px}.ok{color:var(--ok)}.bad{color:var(--bad)}.warn{color:var(--warn)}
+button,input,textarea,select,.btn{font:inherit;color:var(--ink);background:var(--card);border:2px solid var(--line);border-radius:12px;padding:13px;width:100%}
+button,.btn{cursor:pointer;font-weight:600;text-align:center;text-decoration:none;display:block}
+:focus-visible{outline:3px solid var(--main);outline-offset:2px}
+.primary{background:var(--main);border-color:var(--main);color:var(--onmain)}
+.big{font-size:24px;padding:28px 14px;font-weight:800}
+.yes{border-color:var(--ok);color:var(--ok)}.no{border-color:var(--bad);color:var(--bad)}
+.left{text-align:left}
+.card{background:var(--card);border-radius:14px;padding:16px;display:flex;flex-direction:column;gap:10px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.top button{width:auto;padding:8px 14px;font-size:15px}
+.two,.three{display:grid;gap:10px;grid-template-columns:1fr 1fr}.three{grid-template-columns:repeat(3,1fr)}
+.num{background:var(--bg);border-radius:10px;padding:10px;text-align:center;font-size:13px;color:var(--mute)}
+.num b{display:block;font-size:26px;color:var(--ink)}
+.card.num{background:var(--card);gap:0}
+.bar{height:12px;border-radius:8px;background:var(--line);overflow:hidden}.bar i{display:block;height:100%;background:var(--main)}
+.tabs button{padding:10px 4px;font-size:14px}.tabs .on{background:var(--main);border-color:var(--main);color:var(--onmain)}
+.line{border-top:1px solid var(--line);padding-top:8px;overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<main id="app"><p class="mute">Loading…</p></main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script type="module" src="app.js"></script>
+</body>
+</html>
