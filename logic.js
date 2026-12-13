@@ -105,12 +105,17 @@ export function stats(parcels, callerId, today) {
   return { done: done.length, left, total: done.length + left, np: n('np'), yes: n('yes'), no: n('no') };
 }
 
+// A finished parcel that shows up in a later failed report needs a new call.
+export const reopens = (old, today) => !old.outcome && old.status === 'done' && old.calledDay < today;
+
 export function warnings(parcels, callers, today) {
   const out = [];
   for (const c of callers) {
     const s = stats(parcels, c.id, today);
     if (c.active && s.left && s.left >= s.total / 2) out.push({ id: c.id, text: `${s.left} of ${s.total} parcels are still not called.` });
     if (s.done >= 5 && s.np / s.done >= 0.6) out.push({ id: c.id, text: `${s.np} of ${s.done} calls are "not picked". Check the phone call log.` });
+    const fixes = parcels.flatMap(p => p.history || []).filter(h => h.by === c.id && h.type === 'fix' && h.day === today).length;
+    if (fixes >= 3) out.push({ id: c.id, text: `${fixes} saved answers were changed today.` });
     for (const p of parcels.filter(p => p.calledBy === c.id)) {
       if (p.result === 'yes' && p.outcome === 'returned') out.push({ id: c.id, text: `${p.tracking} was marked "wants parcel" but came back.` });
       if (p.check === 'not-called') out.push({ id: c.id, text: `${p.tracking}: the customer says nobody called.` });
